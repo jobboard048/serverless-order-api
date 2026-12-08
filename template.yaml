@@ -1,0 +1,351 @@
+AWSTemplateFormatVersion: "2010-09-09"
+# The Transform line turns this into an AWS SAM template. SAM is a thin layer on
+# top of CloudFormation: short resource types like AWS::Serverless::Function are
+# expanded into the full set of CloudFormation resources (function, IAM role,
+# API Gateway methods, permissions, event source mappings...) at deploy time.
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AnyCompany Retail - serverless order API (DVA-C02 Domain 1 bonus assignment).
+  API Gateway (REST) -> Lambda -> DynamoDB, then SQS -> Lambda -> fulfilment.
+
+# -----------------------------------------------------------------------------
+# PARAMETERS
+# Values that change between environments (dev / test / prod). They feed the
+# environment variables below, so the *code* never changes when you promote it.
+# -----------------------------------------------------------------------------
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, test, prod]
+    Description: Environment name. Used in resource names and as the API stage.
+
+  FulfilmentMaxConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 2   # 2 is the minimum AWS allows for SQS maximum concurrency
+    Description: >
+      Upper bound on how many fulfilment Lambdas run at once. Protects the other
+      team's slower fulfilment system during order bursts.
+
+  # --- Task 1.2: optional VPC attachment -------------------------------------
+  # Leave both empty (the default) and the functions run outside a VPC, which is
+  # what this design needs: DynamoDB and SQS are reached over public AWS
+  # endpoints. Fill them in only if a function must reach a PRIVATE resource
+  # (e.g. an RDS database or ElastiCache cluster). See docs/task-1.2-lambda.md.
+  PrivateSubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional. Private subnet IDs to attach the functions to.
+  LambdaSecurityGroupIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional. Security group IDs for the functions' network interfaces.
+
+Conditions:
+  # True only when the deployer supplied subnets -> attach Lambda to the VPC.
+  UseVpc: !Not [!Equals [!Join ["", !Ref PrivateSubnetIds], ""]]
+
+# -----------------------------------------------------------------------------
+# GLOBALS - settings shared by every function, so they are set once.
+# -----------------------------------------------------------------------------
+Globals:
+  Function:
+    Runtime: python3.12   # matches the Python installed locally, so `sam build` works without Docker
+    Architectures: [arm64]       # Graviton: ~20% cheaper per GB-second than x86
+    Tracing: Active              # X-Ray traces, so you can follow one order end to end
+    LoggingConfig:
+      LogFormat: JSON            # Structured logs -> easy to query in CloudWatch Logs Insights
+    Environment:
+      Variables:
+        # Task 1.2: configuration lives in environment variables, not in code.
+        # !Ref OrdersTable resolves to the *actual* table name of THIS stack, so
+        # the same zip works in dev, test and prod without edits.
+        ORDERS_TABLE_NAME: !Ref OrdersTable
+        STAGE: !Ref Stage
+    # Conditional VPC attachment (Task 1.2). AWS::NoValue removes the property
+    # entirely when UseVpc is false.
+    VpcConfig: !If
+      - UseVpc
+      - SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds: !Ref LambdaSecurityGroupIds
+      - !Ref AWS::NoValue
+
+Resources:
+  # ===========================================================================
+  # TASK 1.1 - API Gateway REST API with request validation
+  # ===========================================================================
+  OrdersApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub anycompany-orders-${Stage}
+      StageName: !Ref Stage
+      # Throttling protects everything behind the API during bursts. Requests
+      # above these limits get HTTP 429 *before* any Lambda is invoked.
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          ThrottlingRateLimit: 100   # steady-state requests per second
+          ThrottlingBurstLimit: 200  # short spikes allowed above the rate
+          MetricsEnabled: true
+      # Models are JSON Schemas (draft-04) that API Gateway checks the request
+      # body against. A body that does not match is rejected with HTTP 400 and
+      # NO Lambda invocation happens -> you don't pay for, or debug, bad input.
+      Models:
+        CreateOrderModel:
+          $schema: "http://json-schema.org/draft-04/schema#"
+          title: CreateOrder
+          type: object
+          additionalProperties: false        # reject unknown fields
+          required: [customerId, items]
+          properties:
+            customerId:
+              type: string
+              minLength: 1
+              maxLength: 64
+            status:
+              type: string
+              enum: [DRAFT, SUBMITTED]       # DRAFT orders get a TTL (Task 1.3)
+            items:
+              type: array
+              minItems: 1
+              maxItems: 50
+              items:
+                type: object
+                additionalProperties: false
+                required: [sku, quantity, unitPrice]
+                properties:
+                  sku:
+                    type: string
+                    minLength: 1
+                  quantity:
+                    type: integer
+                    minimum: 1
+                  unitPrice:
+                    type: number
+                    minimum: 0
+      # Return validation errors as readable JSON instead of the default
+      # {"message": "Invalid request body"} - the $context variable contains
+      # the exact reason (e.g. "required key [items] not found").
+      GatewayResponses:
+        BAD_REQUEST_BODY:
+          StatusCode: 400
+          ResponseTemplates:
+            application/json: '{"error": "ValidationError", "detail": "$context.error.validationErrorString"}'
+
+  # ===========================================================================
+  # TASK 1.2 - Order API Lambda (synchronous, behind the API)
+  # ===========================================================================
+  OrderApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub anycompany-order-api-${Stage}
+      CodeUri: src/order_api/
+      Handler: app.lambda_handler
+      # Deliberate choices instead of the defaults (128 MB / 3 s):
+      # - 256 MB: Lambda gives CPU in proportion to memory; 256 MB makes cold
+      #   starts of boto3 noticeably faster for a few cents more. Tune it later
+      #   with AWS Lambda Power Tuning using real traffic.
+      # - 10 s: the work is one DynamoDB write + one SQS send (~100 ms). 10 s is
+      #   generous for retries inside the SDK, yet well under API Gateway's 29 s
+      #   integration timeout, so the client gets OUR error, not a 504.
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables:
+          FULFILMENT_QUEUE_URL: !Ref FulfilmentQueue  # !Ref on a queue = its URL
+          DRAFT_TTL_HOURS: "24"
+      # Least-privilege IAM via SAM policy templates. Each one expands into an
+      # IAM statement scoped to exactly one resource.
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt FulfilmentQueue.QueueName
+        # Only needed when attached to a VPC: lets Lambda create network
+        # interfaces (ENIs) in your subnets.
+        - !If [UseVpc, AWSLambdaVPCAccessExecutionRole, !Ref AWS::NoValue]
+      Events:
+        CreateOrder:
+          Type: Api            # API Gateway REST API (Type: HttpApi would be HTTP API)
+          Properties:
+            RestApiId: !Ref OrdersApi
+            Path: /orders
+            Method: POST
+            # This wires the model above to this route and turns on body
+            # validation (creates an AWS::ApiGateway::RequestValidator).
+            RequestModel:
+              Model: CreateOrderModel
+              Required: true
+              ValidateBody: true
+        GetOrder:
+          Type: Api
+          Properties:
+            RestApiId: !Ref OrdersApi
+            Path: /orders/{orderId}
+            Method: GET
+            # Parameter validation: path param must be present.
+            RequestParameters:
+              - method.request.path.orderId:
+                  Required: true
+                  Caching: false
+
+  # ===========================================================================
+  # TASK 1.1 / 1.2 - The queue that decouples intake from fulfilment
+  # ===========================================================================
+  FulfilmentQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub anycompany-fulfilment-${Stage}
+      # Rule of thumb from AWS: visibility timeout >= 6 x function timeout.
+      # While a batch is being processed it is invisible to other consumers;
+      # if it is still invisible when Lambda retries, you'd get duplicates.
+      VisibilityTimeout: 180         # 6 x 30 s (FulfilmentFunction timeout)
+      MessageRetentionPeriod: 345600 # 4 days: fulfilment can be down a long weekend
+      SqsManagedSseEnabled: true     # encryption at rest, no KMS key to manage
+      # Redrive policy = the dead-letter queue for the async path.
+      # After 5 failed receives, SQS moves the message to the DLQ instead of
+      # retrying forever (a "poison pill" would otherwise block the queue's
+      # capacity and burn Lambda invocations until retention expires).
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FulfilmentDLQ.Arn
+        maxReceiveCount: 5
+
+  FulfilmentDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub anycompany-fulfilment-dlq-${Stage}
+      # Keep failures longer than the source queue (max 14 days) so someone has
+      # time to inspect them and redrive.
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  # Alarm so a message landing in the DLQ is noticed by a human. A DLQ that
+  # nobody watches is just a slower way of losing orders.
+  FulfilmentDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub anycompany-fulfilment-dlq-not-empty-${Stage}
+      AlarmDescription: At least one order failed fulfilment 5 times and is in the DLQ.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt FulfilmentDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # ===========================================================================
+  # TASK 1.2 - Fulfilment consumer Lambda + event source mapping
+  # ===========================================================================
+  FulfilmentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub anycompany-fulfilment-consumer-${Stage}
+      CodeUri: src/fulfilment/
+      Handler: app.lambda_handler
+      # 30 s: calling the other team's (slower) fulfilment system for up to 10
+      # messages. Queue visibility timeout above is derived from this number.
+      MemorySize: 256
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+        # SAM adds sqs:ReceiveMessage/DeleteMessage/... automatically for the
+        # SQS event below, so no extra SQS policy is needed here.
+        - !If [UseVpc, AWSLambdaVPCAccessExecutionRole, !Ref AWS::NoValue]
+      Events:
+        # This block creates an AWS::Lambda::EventSourceMapping (ESM).
+        # Lambda's pollers read the queue and invoke the function with batches.
+        # Batch size and failure handling are configured HERE, on the mapping,
+        # not in the function code and not on the queue.
+        FulfilmentQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt FulfilmentQueue.Arn
+            BatchSize: 10                       # up to 10 messages per invocation
+            MaximumBatchingWindowInSeconds: 5   # wait up to 5 s to fill a batch
+            # Partial batch response: the function returns only the IDs that
+            # failed, so successful messages in the same batch are deleted and
+            # are NOT retried. Without this, one bad message fails all 10.
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            # Cap concurrent invocations from this queue. Bursts pile up in the
+            # queue (cheap, durable) instead of hammering fulfilment.
+            ScalingConfig:
+              MaximumConcurrency: !Ref FulfilmentMaxConcurrency
+      # NOTE: For SQS event source mappings the DLQ lives on the *queue*
+      # (RedrivePolicy above). Lambda's own DeadLetterQueue / OnFailure
+      # destination settings apply to ASYNCHRONOUS invocations (e.g. S3, SNS,
+      # EventBridge, `aws lambda invoke --invocation-type Event`). We configure
+      # one too, so the function is safe if someone invokes it asynchronously.
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2          # Lambda retries async events twice by default
+        MaximumEventAgeInSeconds: 3600   # drop-to-destination after 1 h
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt FulfilmentDLQ.Arn
+
+  # ===========================================================================
+  # TASK 1.3 - DynamoDB orders table
+  # ===========================================================================
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub anycompany-orders-${Stage}
+      # On-demand capacity: no capacity planning, absorbs bursts, pay per request.
+      BillingMode: PAY_PER_REQUEST
+      # Only attributes used in a key (table or index) are declared here.
+      # DynamoDB is schemaless for every other attribute.
+      AttributeDefinitions:
+        - AttributeName: orderId
+          AttributeType: S
+        - AttributeName: customerId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      # Partition key = orderId (a UUID). Most frequent query: "get order X".
+      # UUIDs are unique per order -> extremely high cardinality -> writes and
+      # reads spread evenly across partitions (no hot partition).
+      KeySchema:
+        - AttributeName: orderId
+          KeyType: HASH
+      # The primary key cannot answer "list orders for customer C, newest
+      # first". A Global Secondary Index re-keys the same data to answer it.
+      GlobalSecondaryIndexes:
+        - IndexName: customerId-createdAt-index
+          KeySchema:
+            - AttributeName: customerId
+              KeyType: HASH
+            - AttributeName: createdAt   # ISO-8601 strings sort chronologically
+              KeyType: RANGE
+          Projection:
+            # Only copy what an order-history list needs -> smaller, cheaper index.
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, total]
+      # Time to live: DynamoDB deletes an item some time after the epoch-seconds
+      # value in `expiresAt` has passed. Only DRAFT orders carry this attribute.
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      # Point-in-time recovery: restore to any second in the last 35 days.
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the orders API
+    Value: !Sub https://${OrdersApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}
+  OrdersTableName:
+    Value: !Ref OrdersTable
+  FulfilmentQueueUrl:
+    Value: !Ref FulfilmentQueue
+  FulfilmentDLQUrl:
+    Value: !Ref FulfilmentDLQ

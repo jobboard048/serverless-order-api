@@ -1,0 +1,7 @@
+{
+  "customerId": "cust-1002",
+  "status": "DRAFT",
+  "items": [
+    { "sku": "HOODIE-BLACK-L", "quantity": 1, "unitPrice": 49.0 }
+  ]
+}

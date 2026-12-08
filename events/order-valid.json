@@ -1,0 +1,7 @@
+{
+  "customerId": "cust-1001",
+  "items": [
+    { "sku": "TSHIRT-RED-M", "quantity": 2, "unitPrice": 19.99 },
+    { "sku": "MUG-LOGO", "quantity": 1, "unitPrice": 9.5 }
+  ]
+}

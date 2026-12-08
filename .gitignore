@@ -1,0 +1,14 @@
+# SAM build output
+.aws-sam/
+# Python
+__pycache__/
+*.pyc
+.venv/
+# Local env / secrets
+.env
+samconfig.local.toml
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

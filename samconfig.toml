@@ -1,0 +1,11 @@
+# Saved answers for `sam deploy`. `sam deploy --guided` overwrites this file.
+version = 0.1
+
+[default.global.parameters]
+stack_name = "serverless-order-api"
+
+[default.deploy.parameters]
+resolve_s3 = true                  # let SAM create/manage the artefact bucket
+capabilities = "CAPABILITY_IAM"    # the template creates IAM roles
+confirm_changeset = true           # show what will change before deploying
+parameter_overrides = "Stage=\"dev\""

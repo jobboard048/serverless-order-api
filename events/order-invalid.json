@@ -1,0 +1,7 @@
+{
+  "customerId": "cust-1001",
+  "items": [
+    { "sku": "TSHIRT-RED-M", "quantity": 0 }
+  ],
+  "coupon": "not-allowed-field"
+}

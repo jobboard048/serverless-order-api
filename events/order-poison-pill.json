@@ -1,0 +1,6 @@
+{
+  "customerId": "cust-1003",
+  "items": [
+    { "sku": "FAIL", "quantity": 1, "unitPrice": 1.0 }
+  ]
+}
